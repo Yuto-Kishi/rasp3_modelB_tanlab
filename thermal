@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Raspberry Pi + FLIR Lepton 1.6 (80x60)
+人物の複数検知＋追跡。右上に「N人 検知中」バッジ表示。
+ターミナルへは人数をリアルタイム出力。
+融合検出: ①背景差分×温度ゲート（既存） ②HSV-V＋Canny＋形態学（Leptonチュートリアル流）
+"""
+
+import os, time
+import numpy as np
+import cv2 as cv
+import spidev
+from collections import OrderedDict
+
+# ================= Lepton / VoSPI =================
+W, H = 80, 60
+PKT = 164  # 4B header + 160B payload
+
+def open_spi():
+    spi = spidev.SpiDev()
+    spi.open(0, 0)                 # bus0, CE0
+    spi.max_speed_hz = 20_000_000  # ≤20MHz
+    spi.mode = 3                   # Mode 3（CPOL=1, CPHA=1）
+    spi.lsbfirst = False
+    return spi
+
+def read_frame(spi):
+    frm = np.zeros((H, W), dtype=np.uint16)
+    lines = 0
+    while lines < H:
+        pkt = spi.readbytes(PKT)
+        if len(pkt) != PKT: continue
+        pid = (pkt[0] << 8) | pkt[1]
+        if (pid & 0x0F00) == 0x0F00:  # sync/discard
+            continue
+        line = pid & 0x03FF
+        if 0 <= line < H:
+            data = np.frombuffer(bytearray(pkt[4:]), dtype=">u2")
+            if data.size == W:
+                frm[line] = data; lines += 1
+    return frm
+
+# ================= 温度キャリブ（近似） =================
+class TemperatureCalibrator:
+    def __init__(self, amb_guess=25.0, skin_guess=34.0, smooth=0.05):
+        self.amb_guess, self.skin_guess = amb_guess, skin_guess
+        self.smooth = smooth
+        self.a = None; self.b = None
+        self.manual_amb_raw = None; self.manual_skin_raw = None
+        self.mode = "AUTO"
+
+    def _fit(self, r_amb, r_skin, t_amb, t_skin):
+        if r_skin <= r_amb + 1e-6: return (None, None)
+        a = (t_skin - t_amb) / (r_skin - r_amb); b = t_amb - a*r_amb
+        return a, b
+
+    def auto_update(self, raw):
+        r_amb = float(np.quantile(raw, 0.20))
+        r_skin = float(np.quantile(raw, 0.90))
+        a, b = self._fit(r_amb, r_skin, self.amb_guess, self.skin_guess)
+        if a is None: return
+        if self.a is None:
+            self.a, self.b = a, b
+        else:
+            s = self.smooth
+            self.a = (1-s)*self.a + s*a
+            self.b = (1-s)*self.b + s*b
+        self.mode = "AUTO"
+
+    def manual_commit(self, raw):
+        if self.manual_amb_raw is None or self.manual_skin_raw is None: return
+        a, b = self._fit(self.manual_amb_raw, self.manual_skin_raw, self.amb_guess, self.skin_guess)
+        if a is not None:
+            self.a, self.b = a, b
+            self.mode = "MANUAL"
+
+    def predict(self, raw):
+        if self.a is None or self.b is None:
+            self.auto_update(raw)
+        if self.a is None or self.b is None:
+            return np.zeros_like(raw, np.float32)
+        return (self.a*raw.astype(np.float32) + self.b).astype(np.float32)
+
+    def current_ambient(self, raw):
+        r_amb = float(np.quantile(raw, 0.20))
+        return float(self.a*r_amb + self.b) if (self.a is not None) else self.amb_guess
+
+    def reset(self):
+        self.a = self.b = None
+        self.manual_amb_raw = None; self.manual_skin_raw = None
+        self.mode = "AUTO"
+
+# ================= 前処理 / 背景学習 =================
+class Preprocessor:
+    def __init__(self, ema_alpha=0.01):
+        self.bg = None
+        self.ema_alpha = ema_alpha
+
+    def normalize01(self, raw):
+        # パーセンタイルで外れ抑制 → 0-1 → CLAHE → ぼかし
+        lo = np.percentile(raw, 5.0); hi = np.percentile(raw, 99.5)
+        norm = (np.clip(raw.astype(np.float32), lo, hi) - lo) / (hi - lo + 1e-6)
+        n8 = (norm*255).astype(np.uint8)
+        n8 = cv.createCLAHE(2.0, (8,8)).apply(n8)
+        n8 = cv.GaussianBlur(n8, (3,3), 0)
+        return n8.astype(np.float32)/255.0
+
+    def update_bg(self, norm):
+        if self.bg is None: self.bg = norm.copy()
+        else:
+            a = self.ema_alpha
+            self.bg = (1-a)*self.bg + a*norm
+
+    def motion_mask(self, norm):
+        diff = cv.absdiff(norm, self.bg)
+        mu   = cv.GaussianBlur(diff, (0,0), 3)
+        mu2  = cv.GaussianBlur(diff*diff, (0,0), 3)
+        sigma = np.sqrt(np.maximum(0.0, mu2 - mu*mu)) + 1e-6
+        return (diff > (mu + 2.0*sigma)).astype(np.uint8)*255
+
+    def clean(self, mask):
+        k = cv.getStructuringElement(cv.MORPH_ELLIPSE,(3,3))
+        mask = cv.morphologyEx(mask, cv.MORPH_OPEN,  k, iterations=1)
+        mask = cv.morphologyEx(mask, cv.MORPH_CLOSE, k, iterations=2)
+        return mask
+
+    def watershed_split(self, mask, min_area=40):
+        num,lbl,stats,_ = cv.connectedComponentsWithStats(mask,8)
+        base = np.zeros_like(mask)
+        for i in range(1,num):
+            x,y,w,h,area = stats[i]
+            if area>=min_area: base[lbl==i]=255
+        if base.max()==0: return base
+        dist = cv.distanceTransform(base, cv.DIST_L2, 5)
+        _, sure_fg = cv.threshold(dist, 0.35*dist.max(), 255, 0); sure_fg = sure_fg.astype(np.uint8)
+        k = cv.getStructuringElement(cv.MORPH_ELLIPSE,(3,3))
+        sure_bg = cv.dilate(base, k, iterations=2)
+        unknown = cv.subtract(sure_bg, sure_fg)
+        _, markers = cv.connectedComponents(sure_fg); markers = markers + 1; markers[unknown==255]=0
+        color = cv.cvtColor(base, cv.COLOR_GRAY2BGR); cv.watershed(color, markers)
+        return (markers>1).astype(np.uint8)*255
+
+# ================= 軽量トラッカ =================
+class CentroidTracker:
+    def __init__(self, max_disappeared=12, max_dist=50):
+        self.next_id = 1
+        self.objects = OrderedDict()
+        self.centroids = OrderedDict()
+        self.disappeared = OrderedDict()
+        self.max_disappeared = max_disappeared
+        self.max_dist = max_dist
+    @staticmethod
+    def _centroid(xywh):
+        x,y,w,h = xywh; return (x+w//2, y+h//2)
+    def register(self, box):
+        cid = self.next_id; self.next_id += 1
+        self.objects[cid]=box; self.centroids[cid]=self._centroid(box); self.disappeared[cid]=0
+    def deregister(self, cid):
+        del self.objects[cid]; del self.centroids[cid]; del self.disappeared[cid]
+    def update(self, boxes):
+        if not boxes:
+            for cid in list(self.disappeared.keys()):
+                self.disappeared[cid]+=1
+                if self.disappeared[cid] > self.max_disappeared: self.deregister(cid)
+            return self.objects
+        if not self.objects:
+            for b in boxes: self.register(b); return self.objects
+        ids = list(self.objects.keys())
+        oc  = np.array([self.centroids[i] for i in ids])
+        nc  = np.array([self._centroid(b) for b in boxes])
+        D = np.sqrt(((oc[:,None,:]-nc[None,:,:])**2).sum(2))
+        rows = D.min(1).argsort(); used=set()
+        for r in rows:
+            c = D[r].argmin()
+            if c in used or D[r,c] > self.max_dist: continue
+            cid = ids[r]
+            self.objects[cid] = boxes[c]; self.centroids[cid] = nc[c].tolist(); self.disappeared[cid]=0
+            used.add(c)
+        for i,b in enumerate(boxes):
+            if i not in used: self.register(b)
+        for cid in list(self.objects.keys()):
+            if self.disappeared[cid] > self.max_disappeared: self.deregister(cid)
+        return self.objects
+
+# ================= 候補抽出 / 温度ゲート =================
+def boxes_from_mask(mask, min_area=60, min_ar=0.7):
+    boxes=[]
+    num,lbl,stats,_ = cv.connectedComponentsWithStats(mask,8)
+    for i in range(1,num):
+        x,y,w,h,area = stats[i]
+        if area < min_area: continue
+        if h/(w+1e-6) < min_ar: continue
+        boxes.append((x,y,w,h))
+    return boxes
+
+def temperature_gate(raw, box, calibrator, dT_thresh=3.5, skin_range=(30.0,38.0)):
+    x,y,w,h = box
+    roi = raw[max(0,y):min(H,y+h), max(0,x):min(W,x+w)]
+    if roi.size==0: return False,0.0,0.0,0.0
+    T = calibrator.predict(roi)
+    T_med = float(np.median(T))
+    T_hot = float(np.quantile(T,0.90))
+    T_amb = calibrator.current_ambient(raw)
+    dT = T_hot - T_amb
+    ok = (dT >= dT_thresh) and (skin_range[0] <= T_med <= skin_range[1])
+    return ok, T_med, T_hot, dT
+
+# ================== Leptonチュートリアル流：HSV-V＋Canny ==================
+def edge_hot_region_from_color(color_bgr):
+    """
+    color_bgr: 80x60 の擬似カラー（INFERNO等）BGR
+    1) HSVのVチャンネル
+    2) 両側フィルタでエッジ保存スムージング
+    3) Cannyでエッジ抽出
+    4) Vのしきい（二値）→ 侵食→膨張で小片除去
+    5) edges AND hot で候補エッジ → 膨張→塗りつぶし で領域化
+    """
+    hsv = cv.cvtColor(color_bgr, cv.COLOR_BGR2HSV)
+    v   = hsv[:,:,2]
+    blurred = cv.bilateralFilter(v, 9, 150, 150)
+    th = 70
+    edges = cv.Canny(blurred, th, th*2, L2gradient=True)
+    _, hot = cv.threshold(blurred, 200, 255, cv.THRESH_BINARY)
+
+    erodeSize, dilateSize = 5, 7
+    ker_e = np.ones((erodeSize, erodeSize), np.uint8)
+    ker_d = np.ones((dilateSize, dilateSize), np.uint8)
+    hot = cv.dilate(cv.erode(hot, ker_e), ker_d)
+
+    edge_sel = cv.bitwise_and(edges, hot)
+    edge_sel = cv.dilate(edge_sel, np.ones((3,3), np.uint8), iterations=1)
+
+    cnts,_ = cv.findContours(edge_sel, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
+    region = np.zeros_like(hot)
+    if cnts:
+        cv.drawContours(region, cnts, -1, 255, thickness=cv.FILLED)
+        region = cv.morphologyEx(region, cv.MORPH_CLOSE, np.ones((5,5),np.uint8), iterations=1)
+    return region, v, edges, hot
+
+# ================= 日本語バッジ（右上） =================
+def _find_jp_font():
+    candidates = [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
+        "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf",
+        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+    ]
+    for p in candidates:
+        if os.path.exists(p): return p
+    return None
+
+def draw_top_right_badge_jp(bgr_img, text="検知中", bg=(0,0,255), alpha=0.85, font_path=None):
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:
+        # Pillowが無い場合は英語フォールバック
+        H,W = bgr_img.shape[:2]
+        margin=12; pad_y,pad_x=8,12
+        font=cv.FONT_HERSHEY_SIMPLEX; scale,thick=0.7,2
+        label="DETECTED"; (tw,th),_=cv.getTextSize(label,font,scale,thick)
+        bw,bh=tw+pad_x*2, th+pad_y*2
+        x2=W-margin; x1=x2-bw; y1=margin; y2=y1+bh
+        overlay=bgr_img.copy()
+        cv.rectangle(overlay,(x1,y1),(x2,y2),bg,-1)
+        cv.addWeighted(overlay,alpha,bgr_img,1-alpha,0,bgr_img)
+        cv.putText(bgr_img,label,(x1+pad_x,y1+pad_y+th-2),font,scale,(255,255,255),thick,cv.LINE_AA)
+        return bgr_img
+
+    H,W = bgr_img.shape[:2]
+    font_path = font_path or _find_jp_font()
+    if font_path is None:
+        return draw_top_right_badge_jp(bgr_img, text="DETECTED", bg=bg, alpha=alpha, font_path="__fallback__")
+
+    rgb = cv.cvtColor(bgr_img, cv.COLOR_BGR2RGB)
+    from PIL import Image, ImageDraw, ImageFont
+    im = Image.fromarray(rgb).convert("RGBA")
+    draw = ImageDraw.Draw(im)
+    base = max(18, int(min(H,W)*0.035))
+    font = ImageFont.truetype(font_path, base)
+    tw,th = draw.textbbox((0,0), text, font=font)[2:]
+    pad_x, pad_y = int(base*0.7), int(base*0.5)
+    bw,bh = tw+pad_x*2, th+pad_y*2
+    x2=W-12; x1=x2-bw; y1=12; y2=y1+bh
+    badge = Image.new("RGBA",(bw,bh),(bg[2],bg[1],bg[0], int(255*alpha)))
+    im.alpha_composite(badge,(x1,y1))
+    draw.text((x1+pad_x, y1+pad_y-2), text, font=font, fill=(255,255,255,255))
+    out = cv.cvtColor(np.array(im.convert("RGB")), cv.COLOR_RGB2BGR)
+    bgr_img[:] = out
+    return bgr_img
+
+# ================== メイン ==================
+def main():
+    VIEW_W, VIEW_H = 960, 720
+    DT_THRESH = 3.5
+    SKIN_RANGE = (30.0, 38.0)
+    MIN_AREA = 60; MIN_AR = 0.7
+
+    spi = open_spi()
+    prep = Preprocessor(ema_alpha=0.01)
+    calib = TemperatureCalibrator(amb_guess=25.0, skin_guess=34.0, smooth=0.05)
+    tracker = CentroidTracker(max_disappeared=12, max_dist=50)
+
+    cv.namedWindow("Thermal", cv.WINDOW_NORMAL); cv.resizeWindow("Thermal", VIEW_W, VIEW_H)
+    cv.namedWindow("Mask",    cv.WINDOW_NORMAL); cv.resizeWindow("Mask", 480, 360)
+
+    # デバッグ表示（V / Edges / Hot）切替
+    debug = False
+    def ensure_debug_windows():
+        cv.namedWindow("V-Channel", cv.WINDOW_NORMAL);   cv.resizeWindow("V-Channel", 320, 240)
+        cv.namedWindow("Edges",     cv.WINDOW_NORMAL);   cv.resizeWindow("Edges", 320, 240)
+        cv.namedWindow("HotMask",   cv.WINDOW_NORMAL);   cv.resizeWindow("HotMask", 320, 240)
+
+    print("q/ESC: 終了, s: 保存, r: キャリブリセット, a: 周辺=環境サンプル, h: 中央=皮膚サンプル, d: デバッグ表示ON/OFF")
+
+    last_count = None
+    last_log_t = 0.0
+
+    while True:
+        t0 = time.time()
+        raw = read_frame(spi)
+
+        # ---- 前処理＆背景更新 ----
+        norm = prep.normalize01(raw)
+        prep.update_bg(norm)
+        dyn = prep.motion_mask(norm)
+        thr = np.quantile(norm, 0.85)
+        warm = (norm > thr).astype(np.uint8)*255
+        mask_wd = prep.clean(cv.bitwise_and(dyn, warm))  # ① 背景差分×温領域
+
+        # 表示用カラー（擬似カラー）
+        vis = cv.applyColorMap((norm*255).astype(np.uint8), cv.COLORMAP_INFERNO)
+
+        # ---- HSV-V＋Canny からの領域（Leptonチュートリアル流） ----
+        region_edge, v_img, edges, hot = edge_hot_region_from_color(vis)   # ②
+        # 融合（厳しめ）：AND。極端に削りすぎたらフォールバック
+        mask = cv.bitwise_and(mask_wd, region_edge)
+        if cv.countNonZero(mask) < 30:
+            mask = mask_wd.copy()
+        mask = prep.watershed_split(mask, min_area=40)
+
+        # 自動キャリブ
+        if calib.mode=="AUTO":
+            calib.auto_update(raw)
+
+        # 候補→温度ゲート
+        boxes = boxes_from_mask(mask, min_area=MIN_AREA, min_ar=MIN_AR)
+        passed = []; temp_stats={}
+        for b in boxes:
+            ok,Tmed,Thot,dT = temperature_gate(raw,b,calib, dT_THRESH, SKIN_RANGE)
+            if ok:
+                passed.append(b); temp_stats[tuple(b)]=(Tmed,Thot,dT)
+
+        # 追跡
+        tracks = tracker.update(passed)
+
+        # 可視化
+        Tamb = calib.current_ambient(raw)
+        view = cv.resize(vis, (VIEW_W, VIEW_H), interpolation=cv.INTER_CUBIC)
+
+        for cid,(x,y,w,h) in tracks.items():
+            sx=int(x/W*VIEW_W); sy=int(y/H*VIEW_H)
+            sw=int(w/W*VIEW_W); sh=int(h/H*VIEW_H)
+            cv.rectangle(view,(sx,sy),(sx+sw,sy+sh),(0,255,0),2)
+            key=(x,y,w,h)
+            if key in temp_stats: Tmed,Thot,dT = temp_stats[key]
+            else:
+                roi = raw[y:y+h, x:x+w]
+                if roi.size>0:
+                    T=calib.predict(roi); Tmed=float(np.median(T)); Thot=float(np.quantile(T,0.90))
+                    dT=Thot-Tamb
+                else: Tmed=Thot=dT=0.0
+            cv.putText(view, f"ID {cid}  T~{Tmed:.1f}C  dT~{dT:.1f}C",
+                       (sx, max(24, sy-6)), cv.FONT_HERSHEY_SIMPLEX, 0.7, (0,255,0), 2)
+
+        # バッジ＆FPS
+        person_count = len(tracks)
+        if person_count>0:
+            draw_top_right_badge_jp(view, text=f"{person_count}人 検知中")
+        fps = 1.0/max(1e-6, time.time()-t0)
+        cv.putText(view, f"{fps:.1f} FPS | Calib:{calib.mode}  Amb~{Tamb:.1f}C",
+                   (10, VIEW_H-12), cv.FONT_HERSHEY_SIMPLEX, 0.65, (255,255,255), 1)
+
+        # ターミナル出力（リアルタイム）
+        print(f"\r現在の検知人数: {person_count}人", end="", flush=True)
+        now=time.time()
+        if (person_count!=last_count) or (now-last_log_t>=1.0):
+            print(f"\n[{time.strftime('%H:%M:%S')}] 検知人数: {person_count}")
+            last_count=person_count; last_log_t=now
+
+        # 表示
+        cv.imshow("Thermal", view)
+        cv.imshow("Mask", cv.resize(mask, (480,360), interpolation=cv.INTER_NEAREST))
+        if debug:
+            if cv.getWindowProperty("V-Channel", cv.WND_PROP_VISIBLE) < 1: ensure_debug_windows()
+            cv.imshow("V-Channel", cv.resize(v_img,(320,240), interpolation=cv.INTER_NEAREST))
+            cv.imshow("Edges",     cv.resize(edges,(320,240), interpolation=cv.INTER_NEAREST))
+            cv.imshow("HotMask",   cv.resize(hot,(320,240), interpolation=cv.INTER_NEAREST))
+
+        # キー操作
+        k=cv.waitKey(1)&0xFF
+        if k in (27, ord('q')): break
+        if k==ord('s'):
+            cv.imwrite("thermal_fused_view.png", view)
+            cv.imwrite("thermal_fused_mask.png", cv.resize(mask,(480,360), interpolation=cv.INTER_NEAREST))
+            print("\nSaved: thermal_fused_view.png / thermal_fused_mask.png")
+        if k==ord('r'):
+            calib.reset(); print("\nCalibration reset.")
+        if k==ord('a'):
+            ring=raw.copy(); ring[10:-10,10:-10]=0; nz=ring[ring>0]
+            if nz.size>0:
+                calib.manual_amb_raw=float(np.median(nz)); calib.manual_commit(raw)
+                print(f"\nManual ambient raw={calib.manual_amb_raw:.1f}")
+        if k==ord('h'):
+            x0=int(W*0.30); x1=int(W*0.70); y0=int(H*0.35); y1=int(H*0.65)
+            roi=raw[y0:y1, x0:x1]
+            if roi.size>0:
+                calib.manual_skin_raw=float(np.quantile(roi,0.90)); calib.manual_commit(raw)
+                print(f"\nManual skin raw={calib.manual_skin_raw:.1f}")
+        if k==ord('d'):
+            debug = not debug
+            if not debug:
+                for wn in ["V-Channel","Edges","HotMask"]:
+                    try: cv.destroyWindow(wn)
+                    except: pass
+
+    spi.close()
+    cv.destroyAllWindows()
+
+if __name__ == "__main__":
+    main()
+
